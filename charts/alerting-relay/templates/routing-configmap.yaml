@@ -1,0 +1,11 @@
+{{- if .Values.routing }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "alerting-relay.fullname" . }}-routing
+  labels:
+    {{- include "alerting-relay.labels" . | nindent 4 }}
+data:
+  routing.yaml: |
+    {{- toYaml .Values.routing | nindent 4 }}
+{{- end }}

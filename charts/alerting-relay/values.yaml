@@ -20,9 +20,20 @@ configMap:
   create: false
   name: alerting-relay
   # content:
-  #   SLACK_CHANNELS: '{"cluster-a":{"alerting":"#alerts","notifications":"#notify"}}'
   #   LOG_FORMAT: "json"
   #   LOG_LEVEL: "info"
+
+# Routing tree (see README "Routing"). When set, the chart renders it into a
+# ConfigMap, mounts it and sets ROUTING_CONFIG. Replaces the deprecated
+# SLACK_CHANNELS variable.
+routing: {}
+  # route:
+  #   channel: "#catch-all"
+  #   routes:
+  #     - matchers: [cluster="prod", severity=~"critical|high|warning"]
+  #       channel: "#prod-alerts"
+  #     - matchers: [cluster="prod"]
+  #       channel: "#prod-notifications"
 
 serviceAccount:
   create: false

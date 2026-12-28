@@ -147,9 +147,16 @@ func (rl *relay) updateArgoGroup(key string, evs []webhook.ArgoEvent) error {
 	worst := slack.WorstArgoEvent(apps)
 
 	if existing == nil || existing.Status == "resolved" {
-		// Argo CD events always go to the cluster's notifications channel;
-		// the alerting channel is reserved for Alertmanager.
-		channel, ok := resolveChannel(rl.cfg.SlackChannels, map[string]string{"cluster": latest.Cluster})
+		// Argo CD events use their own tree (argocd_route), falling back to
+		// the alert tree when it isn't configured.
+		tree := rl.cfg.ArgoRoute
+		if tree == nil {
+			tree = rl.cfg.Route
+		}
+		channel, ok := resolveChannel(tree, map[string]string{
+			"cluster": latest.Cluster, "namespace": latest.Namespace,
+			"app": latest.App, "repo": latest.Repo, "event": latest.Event,
+		})
 		if !ok {
 			return fmt.Errorf("no slack channel configured for cluster %q", latest.Cluster)
 		}

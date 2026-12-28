@@ -4,7 +4,7 @@ package webhook
 // Event is one of: syncing, synced, sync-failed, degraded, healthy.
 type ArgoEvent struct {
 	App       string `json:"app"`
-	Cluster   string `json:"cluster"` // destination cluster; routes via SLACK_CHANNELS like the alert `cluster` label
+	Cluster   string `json:"cluster"` // destination cluster; routes like the alert `cluster` label
 	Namespace string `json:"namespace"`
 	Revision  string `json:"revision"`
 	Event     string `json:"event"`
