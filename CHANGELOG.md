@@ -1,5 +1,16 @@
 # Changelog
 
+## [1.0.0](https://github.com/next-gen-infrastructure/alerting-relay/compare/v0.15.3...v1.0.0) (2026-12-28)
+
+
+### ⚠ BREAKING CHANGES
+
+* SLACK_CHANNELS is deprecated and ignored when ROUTING_CONFIG is set. When only SLACK_CHANNELS is set it is converted to a route tree, but a cluster without an "alerting" channel now sends high-severity alerts to its "notifications" channel instead of dropping them.
+
+### Features
+
+* route alerts and Argo CD events with a YAML routing tree ([da4da2f](https://github.com/next-gen-infrastructure/alerting-relay/commit/da4da2f1f29856c1fa31878153ba204232662364))
+
 ## [0.15.3](https://github.com/next-gen-infrastructure/alerting-relay/compare/v0.15.2...v0.15.3) (2026-11-12)
 
 
