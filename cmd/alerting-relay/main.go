@@ -38,8 +38,9 @@ type ClusterChannels struct {
 type Config struct {
 	DatabaseURL     string
 	SlackToken      string
-	SlackChannels   map[string]ClusterChannels // cluster label -> channels
-	SlackTeams      map[string]string          // team label -> Slack user-group ID, for real pings
+	Route           *Route            // routing tree (ROUTING_CONFIG, or converted from SLACK_CHANNELS)
+	ArgoRoute       *Route            // optional Argo CD tree (argocd_route); nil falls back to Route
+	SlackTeams      map[string]string // team label -> Slack user-group ID, for real pings
 	WebhookToken    string
 	AlertmanagerURL string // optional; enables inhibited-alert thread comments
 	GrafanaURL      string // default Grafana base URL, overridable per cluster
@@ -47,12 +48,24 @@ type Config struct {
 }
 
 func loadConfig() Config {
-	var channels map[string]ClusterChannels
-	if raw := os.Getenv("SLACK_CHANNELS"); raw != "" {
+	var route, argoRoute *Route
+	if path := os.Getenv("ROUTING_CONFIG"); path != "" {
+		var err error
+		if route, argoRoute, err = loadRouting(path); err != nil {
+			slog.Error("invalid ROUTING_CONFIG", "err", err)
+			os.Exit(1)
+		}
+		if os.Getenv("SLACK_CHANNELS") != "" {
+			slog.Warn("SLACK_CHANNELS is ignored because ROUTING_CONFIG is set")
+		}
+	} else if raw := os.Getenv("SLACK_CHANNELS"); raw != "" {
+		var channels map[string]ClusterChannels
 		if err := json.Unmarshal([]byte(raw), &channels); err != nil {
 			slog.Error("invalid SLACK_CHANNELS", "err", err)
 			os.Exit(1)
 		}
+		slog.Warn("SLACK_CHANNELS is deprecated, use ROUTING_CONFIG")
+		route = routeFromChannels(channels)
 	}
 	var teams map[string]string
 	if raw := os.Getenv("SLACK_TEAMS"); raw != "" {
@@ -64,7 +77,8 @@ func loadConfig() Config {
 	return Config{
 		DatabaseURL:     os.Getenv("DATABASE_URL"),
 		SlackToken:      os.Getenv("SLACK_BOT_TOKEN"),
-		SlackChannels:   channels,
+		Route:           route,
+		ArgoRoute:       argoRoute,
 		SlackTeams:      teams,
 		WebhookToken:    os.Getenv("WEBHOOK_TOKEN"),
 		GrafanaURL:      os.Getenv("GRAFANA_URL"),
@@ -99,40 +113,25 @@ func newLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(os.Stdout, opts))
 }
 
-// highSeverity is the set of severity values routed to the "alerting" channel;
-// anything else (info, unset) goes to "notifications".
-var highSeverity = map[string]bool{"critical": true, "high": true, "warning": true}
-
-// resolveChannel picks the destination Slack channel from the alert's own
-// cluster/severity labels — the relay is the single place this mapping lives,
-// so Alertmanager doesn't need per-cluster receiver config to route correctly.
-// Alerts with no "cluster" label (e.g. cluster-agnostic rules) route through
-// the "default" entry, if configured.
-func resolveChannel(channels map[string]ClusterChannels, labels map[string]string) (string, bool) {
-	clusterLabel := labels["cluster"]
-	if clusterLabel == "" {
-		clusterLabel = "default"
-	}
-	cluster, ok := channels[clusterLabel]
-	if !ok {
+// resolveChannel picks the destination Slack channel by walking the routing
+// tree with the alert's labels (cluster, namespace, severity, ...) — the relay
+// is the single place this mapping lives, so Alertmanager doesn't need
+// per-cluster receiver config to route correctly.
+func resolveChannel(root *Route, labels map[string]string) (string, bool) {
+	if root == nil || !root.matches(labels) {
 		return "", false
 	}
-	if highSeverity[labels["severity"]] {
-		return cluster.Alerting, cluster.Alerting != ""
-	}
-	return cluster.Notifications, cluster.Notifications != ""
+	channel, _ := root.match(labels, "", "")
+	return channel, channel != ""
 }
 
-// resolveGrafanaURL picks the Grafana base URL for an alert's cluster label,
-// preferring a per-cluster override in SLACK_CHANNELS, falling back to the
-// GRAFANA_URL default.
-func resolveGrafanaURL(channels map[string]ClusterChannels, defaultURL string, labels map[string]string) string {
-	clusterLabel := labels["cluster"]
-	if clusterLabel == "" {
-		clusterLabel = "default"
-	}
-	if cluster, ok := channels[clusterLabel]; ok && cluster.GrafanaURL != "" {
-		return cluster.GrafanaURL
+// resolveGrafanaURL picks the Grafana base URL of the matching route,
+// falling back to the GRAFANA_URL default.
+func resolveGrafanaURL(root *Route, defaultURL string, labels map[string]string) string {
+	if root != nil && root.matches(labels) {
+		if _, url := root.match(labels, "", ""); url != "" {
+			return url
+		}
 	}
 	return defaultURL
 }
@@ -143,21 +142,22 @@ func resolveGrafanaURL(channels map[string]ClusterChannels, defaultURL string, l
 // groups:read scoped conversations.list call entirely.
 var slackChannelIDPattern = regexp.MustCompile(`^[CGD][A-Z0-9]{8,}$`)
 
-// allChannelsAreIDs reports whether every configured Alerting/Notifications
-// reference is already a raw Slack channel ID, meaning no name lookup (and
-// therefore no ListChannels call) is needed.
-func allChannelsAreIDs(channels map[string]ClusterChannels) bool {
-	for _, cc := range channels {
-		for _, field := range [...]string{cc.Alerting, cc.Notifications} {
-			if field == "" {
-				continue
-			}
-			if !slackChannelIDPattern.MatchString(field) {
-				return false
-			}
+// allChannelsAreIDs reports whether every route channel is already a raw
+// Slack channel ID, meaning no name lookup (and therefore no ListChannels
+// call) is needed.
+func allChannelsAreIDs(roots ...*Route) bool {
+	all := true
+	for _, root := range roots {
+		if root == nil {
+			continue
 		}
+		root.walk(func(r *Route) {
+			if r.Channel != "" && !slackChannelIDPattern.MatchString(r.Channel) {
+				all = false
+			}
+		})
 	}
-	return true
+	return all
 }
 
 // channelIndex builds a name-or-ID -> ID lookup from the workspace's channel
@@ -171,27 +171,29 @@ func channelIndex(channels []slack.Channel) map[string]string {
 	return index
 }
 
-// resolveChannels replaces every non-empty Alerting/Notifications reference
-// in channels with its resolved Slack ID (in place). A reference that
-// matches neither a channel name nor an ID is a hard error: without a real
-// channel there's nowhere to post, so this fails startup instead of
-// silently dropping alerts later.
-func resolveChannels(channels map[string]ClusterChannels, index map[string]string) error {
-	for cluster, cc := range channels {
-		for _, field := range [...]*string{&cc.Alerting, &cc.Notifications} {
-			if *field == "" {
-				continue
-			}
-			name := strings.TrimPrefix(*field, "#")
-			id, ok := index[name]
-			if !ok {
-				return fmt.Errorf("cluster %q: slack channel %q not found (by name or ID)", cluster, *field)
-			}
-			*field = id
+// resolveChannels replaces every route channel with its resolved Slack ID
+// (in place). A reference that matches neither a channel name nor an ID is a
+// hard error: without a real channel there's nowhere to post, so this fails
+// startup instead of silently dropping alerts later.
+func resolveChannels(index map[string]string, roots ...*Route) error {
+	var err error
+	for _, root := range roots {
+		if root == nil {
+			continue
 		}
-		channels[cluster] = cc
+		root.walk(func(r *Route) {
+			if r.Channel == "" || err != nil {
+				return
+			}
+			id, ok := index[strings.TrimPrefix(r.Channel, "#")]
+			if !ok {
+				err = fmt.Errorf("slack channel %q not found (by name or ID)", r.Channel)
+				return
+			}
+			r.Channel = id
+		})
 	}
-	return nil
+	return err
 }
 
 // teamIndex builds a handle-or-ID -> ID lookup from the workspace's user
@@ -278,13 +280,13 @@ func (rl *relay) handleGroup(payload webhook.Payload) error {
 		return err
 	}
 
-	grafanaURL := resolveGrafanaURL(rl.cfg.SlackChannels, rl.cfg.GrafanaURL, payload.CommonLabels)
+	grafanaURL := resolveGrafanaURL(rl.cfg.Route, rl.cfg.GrafanaURL, payload.CommonLabels)
 
 	if existing == nil || existing.Status == "resolved" {
 		if payload.Status != "firing" {
 			return nil // nothing to resolve, never saw it firing (or already resolved)
 		}
-		channel, ok := resolveChannel(rl.cfg.SlackChannels, payload.CommonLabels)
+		channel, ok := resolveChannel(rl.cfg.Route, payload.CommonLabels)
 		if !ok {
 			return fmt.Errorf("no slack channel configured for cluster %q", payload.CommonLabels["cluster"])
 		}
@@ -409,14 +411,14 @@ func main() {
 
 	slackClient := slack.New(cfg.SlackToken)
 
-	if len(cfg.SlackChannels) > 0 && !allChannelsAreIDs(cfg.SlackChannels) {
+	if !allChannelsAreIDs(cfg.Route, cfg.ArgoRoute) {
 		channels, err := slackClient.ListChannels()
 		if err != nil {
 			slog.Error("list slack channels", "err", err)
 			os.Exit(1)
 		}
-		if err := resolveChannels(cfg.SlackChannels, channelIndex(channels)); err != nil {
-			slog.Error("resolve SLACK_CHANNELS", "err", err)
+		if err := resolveChannels(channelIndex(channels), cfg.Route, cfg.ArgoRoute); err != nil {
+			slog.Error("resolve slack channels", "err", err)
 			os.Exit(1)
 		}
 	}

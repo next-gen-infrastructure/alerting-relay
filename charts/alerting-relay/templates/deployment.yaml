@@ -42,6 +42,15 @@ spec:
                 name: {{ .Values.secret.name }}
             - configMapRef:
                 name: {{ .Values.configMap.name }}
+          {{- if .Values.routing }}
+          env:
+            - name: ROUTING_CONFIG
+              value: /etc/alerting-relay/routing.yaml
+          volumeMounts:
+            - name: routing
+              mountPath: /etc/alerting-relay
+              readOnly: true
+          {{- end }}
           livenessProbe:
             httpGet:
               path: /healthz
@@ -52,6 +61,12 @@ spec:
               port: http
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
+      {{- if .Values.routing }}
+      volumes:
+        - name: routing
+          configMap:
+            name: {{ include "alerting-relay.fullname" . }}-routing
+      {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

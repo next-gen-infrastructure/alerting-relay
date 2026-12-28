@@ -28,29 +28,34 @@ func TestResolveChannel(t *testing.T) {
 	channels := map[string]ClusterChannels{
 		"dev": {Alerting: "C-DEV-ALERTS", Notifications: "C-DEV-NOTIFS"},
 	}
+	route := routeFromChannels(channels)
 
-	if ch, ok := resolveChannel(channels, map[string]string{"cluster": "dev", "severity": "critical"}); !ok || ch != "C-DEV-ALERTS" {
+	if ch, ok := resolveChannel(route, map[string]string{"cluster": "dev", "severity": "critical"}); !ok || ch != "C-DEV-ALERTS" {
 		t.Fatalf("expected dev critical -> alerting channel, got %q, ok=%v", ch, ok)
 	}
-	if ch, ok := resolveChannel(channels, map[string]string{"cluster": "dev", "severity": "high"}); !ok || ch != "C-DEV-ALERTS" {
+	if ch, ok := resolveChannel(route, map[string]string{"cluster": "dev", "severity": "high"}); !ok || ch != "C-DEV-ALERTS" {
 		t.Fatalf("expected dev high -> alerting channel, got %q, ok=%v", ch, ok)
 	}
-	if ch, ok := resolveChannel(channels, map[string]string{"cluster": "dev", "severity": "warning"}); !ok || ch != "C-DEV-ALERTS" {
+	if ch, ok := resolveChannel(route, map[string]string{"cluster": "dev", "severity": "warning"}); !ok || ch != "C-DEV-ALERTS" {
 		t.Fatalf("expected dev warning -> alerting channel, got %q, ok=%v", ch, ok)
 	}
-	if ch, ok := resolveChannel(channels, map[string]string{"cluster": "dev"}); !ok || ch != "C-DEV-NOTIFS" {
+	if ch, ok := resolveChannel(route, map[string]string{"cluster": "dev"}); !ok || ch != "C-DEV-NOTIFS" {
 		t.Fatalf("expected dev with no severity -> notifications channel, got %q, ok=%v", ch, ok)
 	}
-	if _, ok := resolveChannel(channels, map[string]string{"cluster": "staging", "severity": "critical"}); ok {
+	if _, ok := resolveChannel(route, map[string]string{"cluster": "staging", "severity": "critical"}); ok {
 		t.Fatalf("expected unknown cluster to have no channel")
 	}
 
 	channels["default"] = ClusterChannels{Alerting: "C-DEFAULT-ALERTS", Notifications: "C-DEFAULT-NOTIFS"}
-	if ch, ok := resolveChannel(channels, map[string]string{"severity": "critical"}); !ok || ch != "C-DEFAULT-ALERTS" {
+	route = routeFromChannels(channels)
+	if ch, ok := resolveChannel(route, map[string]string{"severity": "critical"}); !ok || ch != "C-DEFAULT-ALERTS" {
 		t.Fatalf("expected no cluster label -> default alerting channel, got %q, ok=%v", ch, ok)
 	}
-	if ch, ok := resolveChannel(channels, map[string]string{"cluster": "", "severity": "info"}); !ok || ch != "C-DEFAULT-NOTIFS" {
+	if ch, ok := resolveChannel(route, map[string]string{"cluster": "", "severity": "info"}); !ok || ch != "C-DEFAULT-NOTIFS" {
 		t.Fatalf("expected empty cluster label -> default notifications channel, got %q, ok=%v", ch, ok)
+	}
+	if _, ok := resolveChannel(route, map[string]string{"cluster": "staging"}); ok {
+		t.Fatalf("expected unknown cluster not to fall back to default")
 	}
 }
 
@@ -60,24 +65,21 @@ func TestResolveChannelsByNameOrID(t *testing.T) {
 		{Name: "dev-notifs", ID: "C222"},
 	})
 
-	channels := map[string]ClusterChannels{
-		"dev":  {Alerting: "dev-alerts", Notifications: "C222"},   // one by name, one already an ID
-		"prod": {Alerting: "#dev-alerts", Notifications: "C222"}, // name with a "#" prefix
-	}
-	if err := resolveChannels(channels, index); err != nil {
+	root := &Route{Channel: "dev-alerts", Routes: []*Route{ // one by name
+		{Channel: "C222"},        // already an ID
+		{Channel: "#dev-alerts"}, // name with a "#" prefix
+	}}
+	if err := resolveChannels(index, root); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if channels["dev"].Alerting != "C111" || channels["dev"].Notifications != "C222" {
-		t.Fatalf("expected both fields resolved to IDs, got %#v", channels["dev"])
-	}
-	if channels["prod"].Alerting != "C111" {
-		t.Fatalf("expected '#'-prefixed name resolved to ID, got %#v", channels["prod"])
+	if root.Channel != "C111" || root.Routes[0].Channel != "C222" || root.Routes[1].Channel != "C111" {
+		t.Fatalf("expected all channels resolved to IDs, got %q %q %q", root.Channel, root.Routes[0].Channel, root.Routes[1].Channel)
 	}
 }
 
 func TestResolveChannelsErrorsOnUnknownChannel(t *testing.T) {
-	channels := map[string]ClusterChannels{"dev": {Alerting: "does-not-exist"}}
-	if err := resolveChannels(channels, channelIndex(nil)); err == nil {
+	root := &Route{Routes: []*Route{{Channel: "does-not-exist"}}}
+	if err := resolveChannels(channelIndex(nil), root); err == nil {
 		t.Fatalf("expected error for a channel not found by name or ID")
 	}
 }
@@ -105,10 +107,10 @@ func TestResolveTeamsByHandleOrID(t *testing.T) {
 }
 
 func TestResolveGrafanaURL(t *testing.T) {
-	channels := map[string]ClusterChannels{
+	channels := routeFromChannels(map[string]ClusterChannels{
 		"dev":  {GrafanaURL: "https://grafana-dev.example.com"},
 		"prod": {},
-	}
+	})
 
 	if got := resolveGrafanaURL(channels, "https://grafana.example.com", map[string]string{"cluster": "dev"}); got != "https://grafana-dev.example.com" {
 		t.Fatalf("expected per-cluster override, got %q", got)
